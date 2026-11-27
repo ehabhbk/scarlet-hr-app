@@ -50,11 +50,12 @@ class DashboardController extends Controller
             ->where('status', 'active')
             ->get();
 
-        // Currently working: checked in today but haven't checked out
-        $currentlyWorking = AttendanceRecord::where('date', $todayStr)
+        // «المداومون الآن» = كل من سجّل حضوراً اليوم، بما فيهم المتأخر والمبكر
+        // ومن أنهى جلسته وخرج بالفعل. نعتمد تاريخ البصمة نفسها ليطابق ما يظهر في السجل.
+        $currentlyWorking = AttendanceRecord::whereDate('check_in_time', $todayStr)
             ->whereNotNull('check_in_time')
-            ->whereNull('check_out_time')
-            ->count();
+            ->distinct('employee_id')
+            ->count('employee_id');
 
         // ==================== TODAY'S ATTENDANCE ====================
         $deviceUserIdsToday = AttendanceDeviceLog::whereDate('timestamp', $today)
