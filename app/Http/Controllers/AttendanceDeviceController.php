@@ -7,6 +7,7 @@ use App\Models\AttendanceDeviceLog;
 use App\Models\Employee;
 use App\Models\Fingerprint;
 use App\Models\Face;
+use App\Models\Setting;
 use Carbon\Carbon;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Log;
@@ -147,11 +148,14 @@ class AttendanceDeviceController extends Controller
             $zk->disableDevice();
             $logs = $zk->getAttendance();
             $zk->enableDevice();
+
+            $result = $this->persistDeviceLogs($device, $logs);
+            //بعد حفظ كل البصمات في قاعدة البيانات، نمسح سجلات الجهاز حتى لا تُعاد
+            //مزامنة نفس السجلات في كل ضغطة زر (هذا هو سبب بطء الاستجابة).
+            $result['device_logs_cleared'] = $this->clearDeviceLogsIfSafe($zk, $result);
         } finally {
             $zk->disconnect();
         }
-
-        $result = $this->persistDeviceLogs($device, $logs);
 
         $device->last_sync_at = now();
         $device->save();
@@ -176,11 +180,12 @@ class AttendanceDeviceController extends Controller
                     $zk->disableDevice();
                     $logs = $zk->getAttendance();
                     $zk->enableDevice();
+
+                    $result = $this->persistDeviceLogs($device, $logs);
+                    $result['device_logs_cleared'] = $this->clearDeviceLogsIfSafe($zk, $result);
                 } finally {
                     $zk->disconnect();
                 }
-
-                $result = $this->persistDeviceLogs($device, $logs);
 
                 $device->last_sync_at = now();
                 $device->save();
@@ -198,6 +203,43 @@ class AttendanceDeviceController extends Controller
     }
 
     /**
+     * مسح سجلات الجهاز فقط بعد التأكد من حفظ كل البصمات في قاعدة البيانات.
+     * يبقى مسموحاً للموظف بتعطيل السلوك من إعدادات الحضور:
+     * attendance.clear_device_logs_after_sync = false
+     */
+    private function clearDeviceLogsIfSafe($zk, array $result): bool
+    {
+        if (empty($result['can_clear']) || (int)($result['fetched'] ?? 0) <= 0) {
+            return false;
+        }
+
+        $settings = Setting::where('key', 'attendance')->first();
+        $config = $settings && is_array($settings->value) ? $settings->value : [];
+        if (array_key_exists('clear_device_logs_after_sync', $config)
+            && !$config['clear_device_logs_after_sync']) {
+            return false;
+        }
+
+        try {
+            $zk->disableDevice();
+            try {
+                $cleared = $zk->clearAttendance();
+            } finally {
+                $zk->enableDevice();
+            }
+
+            $ok = $cleared !== false;
+            if (!$ok) {
+                Log::warning('تعذر مسح سجلات جهاز البصمة بعد حفظها في قاعدة البيانات');
+            }
+            return $ok;
+        } catch (\Throwable $e) {
+            Log::warning('تعذر مسح سجلات جهاز البصمة: ' . $e->getMessage());
+            return false;
+        }
+    }
+
+    /**
      * حفظ بصمات الجهاز دون تكرار عند إعادة الضغط على زر المزامنة:
      * 1) إزالة التكرار داخل الدفعة الواحدة.
      * 2) upsert باستخدام المفتاح الفريد الموجود في قاعدة البيانات (وليس create).
@@ -206,7 +248,14 @@ class AttendanceDeviceController extends Controller
     private function persistDeviceLogs($device, $logs)
     {
         if (!is_array($logs)) {
-            return ['fetched' => 0, 'stored' => 0, 'inserted' => 0, 'skipped' => 0];
+            return [
+                'fetched' => 0,
+                'stored' => 0,
+                'inserted' => 0,
+                'skipped' => 0,
+                'invalid' => 0,
+                'can_clear' => false,
+            ];
         }
 
         $rows = [];
@@ -249,6 +298,9 @@ class AttendanceDeviceController extends Controller
                 'stored' => 0,
                 'inserted' => 0,
                 'skipped' => $duplicatesInBatch + $invalid,
+                'invalid' => $invalid,
+                // لا نجيز المسح إن كانت هناك صفوف غير صالحة لم تُحفظ في قاعدة البيانات
+                'can_clear' => $invalid === 0,
             ];
         }
 
@@ -291,6 +343,8 @@ class AttendanceDeviceController extends Controller
             'inserted' => count($newRows),
             // مكرر داخل الدفعة + مكرر محفوظ سابقاً + صفوف غير صالحة
             'skipped' => count($rows) - count($newRows) + $duplicatesInBatch + $invalid,
+            'invalid' => $invalid,
+            'can_clear' => $invalid === 0,
         ];
     }
 

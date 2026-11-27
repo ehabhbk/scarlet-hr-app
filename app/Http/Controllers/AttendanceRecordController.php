@@ -228,12 +228,21 @@ class AttendanceRecordController extends Controller
         $record = AttendanceRecord::findOrFail($id);
 
         $data = $request->validate([
+            'punch_kind' => 'nullable|string|in:in,out',
+            'edit_type' => 'nullable|string',
+            'fingerprint_time' => 'nullable',
             'check_in_time' => 'nullable',
             'check_out_time' => 'nullable',
             'check_in_type' => 'nullable|string|in:early,on_time,late',
             'check_out_type' => 'nullable|string|in:early,on_time,late',
             'notes' => 'nullable|string',
         ]);
+
+        // تعديل بصمة مفردة من نافذة «تعديل البصمة»: لا نحذف البصمة الأصلية أبداً،
+        // بل نضيف البصمة المعدّلة كحركة جديدة (أو نملأ الطرف الفارغ في نفس الجلسة).
+        if (!empty($data['punch_kind'])) {
+            return $this->updateSinglePunch($record, $data);
+        }
 
         $tz = 'Africa/Khartoum';
         $updates = [];
@@ -303,6 +312,151 @@ class AttendanceRecordController extends Controller
         $record->refresh();
 
         return response()->json($record->load('employee'));
+    }
+
+    /**
+     * تعديل البصمة نفسها في مكانها: يتغيّر وقتها ونوعها داخل نفس السجل
+     * (نفس المعرّف) فلا تختفي من السجل. إن تغيّر النوع من حضور إلى انصراف
+     * —أو العكس— نحتفظ بالبصمة المقابلة في سجل مستقل حتى لا تضيع هي الأخرى.
+     * ويُسجَّل اتجاه البصمة المعدّلة ليُعتمد عند معالجة البصمة التالية.
+     */
+    private function updateSinglePunch(AttendanceRecord $record, array $data)
+    {
+        if (empty($data['fingerprint_time'])) {
+            return response()->json(['error' => 'وقت البصمة مطلوب'], 422);
+        }
+
+        $tz = 'Africa/Khartoum';
+        // النوع المختار في نافذة التعديل هو الذي يحدد الحقل الهدف،
+        // فتحويل حضور إلى انصراف ينقل البصمة نفسها إلى حقل الانصراف.
+        $editType = strtolower((string) ($data['edit_type'] ?? ''));
+        $isIn = !str_contains($editType, 'checkout');
+        $targetField = $isIn ? 'check_in_time' : 'check_out_time';
+        $targetTypeField = $isIn ? 'check_in_type' : 'check_out_type';
+
+        // هل غيّر المستخدم نوع البصمة أم عدّل وقتها فقط؟
+        $originalKind = strtolower((string) ($data['punch_kind'] ?? ''));
+        if (!in_array($originalKind, ['in', 'out'], true)) {
+            $originalKind = $isIn ? 'in' : 'out';
+        }
+        $typeChanged = $originalKind !== ($isIn ? 'in' : 'out');
+
+        // الحقل الذي تسكنه البصمة الأصلية (قبل التعديل) — وهو نفسه الحقل الهدف
+        // إن لم يتغيّر النوع.
+        $sourceField = $originalKind === 'out' ? 'check_out_time' : 'check_in_time';
+        $sourceTypeField = $originalKind === 'out' ? 'check_out_type' : 'check_in_type';
+
+        $rawTime = $data['fingerprint_time'];
+        $recordDate = $record->date instanceof Carbon ? $record->date->toDateString() : substr((string) $record->date, 0, 10);
+        if (strpos($rawTime, 'T') !== false) {
+            $punchTime = Carbon::parse($rawTime)->setTimezone($tz);
+        } else {
+            $punchTime = Carbon::parse($recordDate . ' ' . $rawTime, $tz);
+        }
+
+        if (str_contains($editType, 'early')) {
+            $type = 'early';
+        } elseif (str_contains($editType, 'late')) {
+            $type = 'late';
+        } else {
+            $type = 'on_time';
+        }
+
+        // عند تغيير النوع: البصمة المعدّلة تنتقل إلى الحقل الجديد في نفس السجل،
+        // وأي بصمة كانت تشغل الحقل الجديد تُحفظ في سجل منفصل حتى لا تضيع.
+        if ($typeChanged) {
+            if (!empty($record->{$targetField})) {
+                $otherPunch = $record->{$targetField} instanceof Carbon
+                    ? $record->{$targetField}->copy()->setTimezone($tz)
+                    : Carbon::parse($record->{$targetField})->setTimezone($tz);
+
+                AttendanceRecord::create([
+                    'employee_id' => $record->employee_id,
+                    'date' => $otherPunch->toDateString(),
+                    $targetField => $otherPunch,
+                    $targetTypeField => $record->{$targetTypeField} ?: 'on_time',
+                    'notes' => 'بصمة أصلية احتُفظ بها عند تعديل نوع بصمة أخرى',
+                ]);
+            }
+
+            // إزالة البصمة من حقلها القديم داخل نفس السجل (لا سجل جديد لها).
+            $record->{$sourceField} = null;
+            $record->{$sourceTypeField} = null;
+        }
+
+        // البصمة المعدّلة تُكتب في نفس السجل (نفس المعرّف) — لا سجل جديد لها.
+        $record->{$targetField} = $punchTime;
+        $record->{$targetTypeField} = $type;
+        if (array_key_exists('notes', $data)) {
+            $record->notes = $data['notes'];
+        }
+
+        $this->calculateDeductions($record, $isIn ? $type : null, $isIn ? null : $type);
+        $record->refresh();
+
+        $this->setManualPunchState($record->employee_id, $isIn ? 'in' : 'out', $punchTime, $record->id);
+
+        return response()->json([
+            'message' => 'تم تعديل البصمة بنجاح',
+            'record' => $record->load('employee'),
+        ]);
+    }
+
+    /** اتجاه آخر بصمة عُدّلت يدوياً (مرجع البصمة التالية). */
+    private function getManualPunchState($employeeId): ?array
+    {
+        $setting = Setting::where('key', 'attendance_manual_punch_state')->first();
+        $value = $setting && is_array($setting->value) ? $setting->value : [];
+
+        return $value[(string) $employeeId] ?? null;
+    }
+
+    private function setManualPunchState($employeeId, string $type, Carbon $at, int $recordId): void
+    {
+        $setting = Setting::firstOrNew(['key' => 'attendance_manual_punch_state']);
+        $value = $setting->value && is_array($setting->value) ? $setting->value : [];
+        $value[(string) $employeeId] = [
+            'type' => $type,
+            'at' => $at->toDateTimeString(),
+            'record_id' => $recordId,
+        ];
+        $setting->value = $value;
+        $setting->save();
+    }
+
+    private function clearManualPunchState($employeeId): void
+    {
+        $this->clearManualPunchStates([$employeeId]);
+    }
+
+    /** قراءة كل الحالات في استعلام واحد بدل استعلام لكل موظف أثناء المزامنة. */
+    private function getAllManualPunchStates(): array
+    {
+        $setting = Setting::where('key', 'attendance_manual_punch_state')->first();
+        $value = $setting && is_array($setting->value) ? $setting->value : [];
+
+        $states = [];
+        foreach ($value as $employeeId => $state) {
+            $states[(string) $employeeId] = $state;
+        }
+        return $states;
+    }
+
+    private function clearManualPunchStates(array $employeeIds): void
+    {
+        if (empty($employeeIds)) {
+            return;
+        }
+        $setting = Setting::where('key', 'attendance_manual_punch_state')->first();
+        if (!$setting || !is_array($setting->value)) {
+            return;
+        }
+        $value = $setting->value;
+        foreach ($employeeIds as $employeeId) {
+            unset($value[(string) $employeeId]);
+        }
+        $setting->value = $value;
+        $setting->save();
     }
 
     public function excuseDelay(Request $request, $id)
@@ -682,6 +836,38 @@ class AttendanceRecordController extends Controller
               ->orWhereNotNull('rotation_group_id');
         })->with('workShift', 'leaves', 'rotationGroup')->get();
 
+        // تحميل البيانات مرة واحدة بدل استعلام لكل موظف وكل يوم
+        // (كان هذا هو السبب الرئيسي في بطء استجابة المزامنة).
+        $shifts = WorkShift::all()->keyBy('id');
+        $employeeIds = $employees->pluck('id')->all();
+
+        $recordsByEmpDate = [];
+        if (!empty($employeeIds)) {
+            foreach (AttendanceRecord::whereIn('employee_id', $employeeIds)
+                ->whereBetween('date', [$fromDate, $toDate])
+                ->select('employee_id', 'date', 'check_in_time', 'check_out_time', 'is_absent')
+                ->get() as $rec) {
+                $recDate = $rec->date instanceof Carbon ? $rec->date->toDateString() : substr((string) $rec->date, 0, 10);
+                $recordsByEmpDate[$rec->employee_id . '|' . $recDate] = $rec;
+            }
+        }
+
+        $travelByEmpDate = [];
+        if (!empty($employeeIds)) {
+            foreach (\App\Models\TravelRequest::whereIn('employee_id', $employeeIds)
+                ->where('status', 'approved')
+                ->where('from_date', '<=', $toDate)
+                ->where('to_date', '>=', $fromDate)
+                ->select('employee_id', 'from_date', 'to_date')
+                ->get() as $travel) {
+                $start = Carbon::parse($travel->from_date)->startOfDay();
+                $end = Carbon::parse($travel->to_date)->endOfDay();
+                for ($d = $start->copy(); $d->lte($end); $d->addDay()) {
+                    $travelByEmpDate[$travel->employee_id . '|' . $d->toDateString()] = true;
+                }
+            }
+        }
+
         // أيام فيها بصمة للموظف (بتوقيت الخرطوم) — البصمة دليل حضور ولو
         // استُهلكت كانصراف لجلسة اليوم السابق، فلا يُحتسب ذلك اليوم غياباً.
         $logDatesByEmployee = [];
@@ -709,7 +895,7 @@ class AttendanceRecordController extends Controller
         foreach ($employees as $employee) {
             // Get effective shift for the first day to check basic shift validity
             $effectiveShiftId = $employee->getEffectiveShiftForDate($fromDate);
-            $shift = $effectiveShiftId ? WorkShift::find($effectiveShiftId) : $employee->workShift;
+            $shift = $effectiveShiftId ? ($shifts->get($effectiveShiftId) ?: $employee->workShift) : $employee->workShift;
             if (!$shift || !$shift->week_days || !is_array($shift->week_days)) continue;
 
             $workDays = $shift->week_days;
@@ -720,7 +906,7 @@ class AttendanceRecordController extends Controller
             for ($date = $startDate->copy(); $date->lte($endDate); $date->addDay()) {
                 // Get effective shift for this specific date (supports rotation)
                 $dayShiftId = $employee->getEffectiveShiftForDate($date);
-                $dayShift = $dayShiftId ? WorkShift::find($dayShiftId) : $shift;
+                $dayShift = $dayShiftId ? ($shifts->get($dayShiftId) ?: $shift) : $shift;
                 if (!$dayShift || !$dayShift->week_days || !is_array($dayShift->week_days)) continue;
 
                 $dayOfWeek = (int) $date->format('w'); // 0=Sunday, 6=Saturday
@@ -737,20 +923,13 @@ class AttendanceRecordController extends Controller
                 if ($activeLeave) continue;
 
                 // Skip if employee has approved travel mission covering this day
-                $activeTravel = \App\Models\TravelRequest::where('employee_id', $employee->id)
-                    ->where('status', 'approved')
-                    ->where('from_date', '<=', $dateStr)
-                    ->where('to_date', '>=', $dateStr)
-                    ->exists();
-                if ($activeTravel) continue;
+                if (isset($travelByEmpDate[$employee->id . '|' . $dateStr])) continue;
 
                 // Skip if employee is not working this day (rotation group)
                 if (!$employee->isWorkingOnDate($date)) continue;
 
                 // Find existing attendance record
-                $record = AttendanceRecord::where('employee_id', $employee->id)
-                    ->where('date', $dateStr)
-                    ->first();
+                $record = $recordsByEmpDate[$employee->id . '|' . $dateStr] ?? null;
 
                 if ($record) {
                     if ($record->check_in_time || $record->check_out_time) continue;
@@ -1033,6 +1212,8 @@ class AttendanceRecordController extends Controller
         $tz = 'Africa/Khartoum';
         $results = [];
         $processedLogIds = [];
+        $manualStates = $this->getAllManualPunchStates();
+        $consumedManualStates = [];
         
         // Group by employee
         $logsByEmployee = $logs->groupBy('device_user_id');
@@ -1067,15 +1248,21 @@ class AttendanceRecordController extends Controller
                 }
             }
 
-            // تحديد نوع آخر بصمة سابقة للموظف من كل سجلاته (كل الأيام بلا استثناء):
-            // نقارن أكبر وقت انصراف بأكبر وقت حضور.
-            $maxIn = AttendanceRecord::where('employee_id', $employee->id)->max('check_in_time');
-            $maxOut = AttendanceRecord::where('employee_id', $employee->id)->max('check_out_time');
+            // تحديد نوع آخر بصمة سابقة للموظف:
+            // التعديل اليدوي هو المرجع إن وُجد (انصراف → البصمة التالية حضور، والعكس)،
+            // وإلا نقارن أكبر وقت انصراف بأكبر وقت حضور من كل سجلاته.
+            $manualState = $manualStates[(string) $employee->id] ?? null;
+            if ($manualState) {
+                $lastWasOut = $manualState['type'] === 'out';
+            } else {
+                $maxIn = AttendanceRecord::where('employee_id', $employee->id)->max('check_in_time');
+                $maxOut = AttendanceRecord::where('employee_id', $employee->id)->max('check_out_time');
 
-            // لا توجد بصمات سابقة → أول بصمة تكون حضوراً.
-            $lastWasOut = true;
-            if ($maxIn || $maxOut) {
-                $lastWasOut = (bool) $maxOut && (!$maxIn || strtotime($maxOut) >= strtotime($maxIn));
+                // لا توجد بصمات سابقة → أول بصمة تكون حضوراً.
+                $lastWasOut = true;
+                if ($maxIn || $maxOut) {
+                    $lastWasOut = (bool) $maxOut && (!$maxIn || strtotime($maxOut) >= strtotime($maxIn));
+                }
             }
 
             // كل بصمة تُعاكِس سابقتها: لا تجاهل للفاصل الزمني ولا لل اليوم.
@@ -1127,6 +1314,12 @@ class AttendanceRecordController extends Controller
                 }
                 $lastWasOut = true;
             }
+
+            // استُهلك التعديل اليدوي في تحديد نوع البصمة التالية؛ ما بعدها
+            // يعود للقاعدة الطبيعية: كل بصمة تعاكس التي قبلها.
+            if ($manualState) {
+                $consumedManualStates[] = $employee->id;
+            }
         }
         
         // Mark all processed logs (ignore unique constraint conflicts from concurrent sync)
@@ -1143,7 +1336,9 @@ class AttendanceRecordController extends Controller
                 }
             }
         }
-        
+
+        $this->clearManualPunchStates($consumedManualStates);
+
         $absencesResult = $this->calculateAbsencesForPeriod($fromDate, $toDate);
         
         return response()->json([
@@ -1466,6 +1661,197 @@ class AttendanceRecordController extends Controller
         
         return response($html, 200)
             ->header('Content-Type', 'text/html; charset=UTF-8');
+    }
+
+    /**
+     * كشف الورديات: عدد أيام الحضور + عدد الورديات في الفترة، وورديات كل يوم.
+     * اسم الوردية يُؤخذ من إسناد الموظف في ذلك اليوم أولاً، فإن لم يطابق وقت
+     * البصمة يُستخدم أقرب حدّ (بداية للدخول / نهاية للخروج) بين الورديات.
+     */
+    public function exportShifts(Request $request)
+    {
+        $fromDate = $request->from_date ?? now()->startOfMonth()->format('Y-m-d');
+        $toDate = $request->to_date ?? now()->format('Y-m-d');
+        $employeeId = $request->employee_id;
+
+        $html = '<html dir="rtl"><head><meta charset="UTF-8"><style>
+            body { font-family: Arial, Tahoma, sans-serif; direction: rtl; padding: 20px; }
+            h1 { text-align: center; color: #0f766e; font-size: 22px; margin-bottom: 4px; }
+            h2 { text-align: center; font-size: 18px; margin: 0 0 12px; color: #333; }
+            .header-info { text-align: center; color: #555; margin-bottom: 12px; }
+            .summary { text-align: center; margin-bottom: 16px; padding: 12px; background: #f0fdfa; border: 1px solid #99f6e4; border-radius: 8px; font-size: 16px; }
+            .summary strong { color: #0f766e; font-size: 20px; }
+            table { width: 100%; border-collapse: collapse; }
+            th { background: #ccfbf1; color: #0f766e; padding: 10px; border: 1px solid #ddd; }
+            td { padding: 8px 10px; border: 1px solid #ddd; vertical-align: top; }
+            tr:nth-child(even) td { background: #fafafa; }
+            .shift { padding: 4px 0 6px; border-bottom: 1px dashed #ddd; }
+            .shift:last-child { border-bottom: 0; }
+            .shift-name { font-weight: bold; color: #0f766e; }
+            .time { color: #555; font-size: 13px; margin-right: 12px; }
+            .empty { color: #999; }
+            .note { text-align: center; color: #666; margin-top: 20px; font-size: 12px; }
+            @media print { @page { size: A4 portrait; } }
+        </style></head><body>';
+
+        $orgSetting = Setting::where('key', 'organization')->first();
+        $orgData = $orgSetting ? (is_array($orgSetting->value) ? $orgSetting->value : (json_decode((string) $orgSetting->value, true) ?? [])) : [];
+        $html .= '<h1>' . e($orgData['name'] ?? 'SCARLET HR') . '</h1>';
+        $html .= '<h2>كشف الورديات</h2>';
+
+        if (!$employeeId) {
+            $html .= '<div class="summary">الرجاء اختيار الموظف أولاً</div></body></html>';
+            return response($html, 200)->header('Content-Type', 'text/html; charset=UTF-8');
+        }
+
+        $employee = Employee::withTrashed()->find($employeeId);
+        if (!$employee) {
+            $html .= '<div class="summary">لم يتم العثور على الموظف</div></body></html>';
+            return response($html, 200)->header('Content-Type', 'text/html; charset=UTF-8');
+        }
+
+        $tz = 'Africa/Khartoum';
+        $records = AttendanceRecord::where('employee_id', $employee->id)
+            ->where(function ($q) use ($fromDate, $toDate) {
+                $q->whereBetween('date', [$fromDate, $toDate])
+                    ->orWhereBetween('check_out_time', [$fromDate . ' 00:00:00', $toDate . ' 23:59:59']);
+            })
+            ->orderBy('date')
+            ->get();
+
+        $shiftsByDate = [];
+        foreach ($records as $record) {
+            $in = $record->check_in_time
+                ? Carbon::parse($record->check_in_time)->setTimezone($tz)
+                : null;
+            $out = $record->check_out_time
+                ? Carbon::parse($record->check_out_time)->setTimezone($tz)
+                : null;
+            if (!$in && !$out) {
+                continue;
+            }
+
+            $anchor = $in ?: $out;
+            $date = $anchor->toDateString();
+            if ($date < $fromDate || $date > $toDate) {
+                continue;
+            }
+
+            $boundary = $in ? 'start_time' : 'end_time';
+            $inType = match ($record->check_in_type) {
+                'late' => 'متأخر',
+                'early' => 'مبكر',
+                default => 'في الوقت',
+            };
+            $outType = match ($record->check_out_type) {
+                'early' => 'مبكر',
+                'late' => 'متأخر',
+                default => 'في الوقت',
+            };
+
+            $shiftsByDate[$date][] = [
+                'name' => $this->resolveShiftName($employee, $anchor, $boundary, $tz),
+                'in' => $in ? $in->format('H:i') : null,
+                'out' => $out ? $out->format('H:i') : null,
+                'in_type' => $in ? $inType : null,
+                'out_type' => $out ? $outType : null,
+            ];
+        }
+
+        ksort($shiftsByDate);
+        $presentDays = count($shiftsByDate);
+        $shiftCount = array_sum(array_map('count', $shiftsByDate));
+
+        $html .= '<div class="header-info">الموظف: <strong>' . e($employee->name) . '</strong> | من ' . e($fromDate) . ' إلى ' . e($toDate) . '</div>';
+        $html .= '<div class="summary">عدد أيام الحضور: <strong>' . $presentDays . '</strong> يوم &nbsp;|&nbsp; عدد الورديات: <strong>' . $shiftCount . '</strong> وردية</div>';
+
+        $dayNames = ['الأحد', 'الإثنين', 'الثلاثاء', 'الأربعاء', 'الخميس', 'الجمعة', 'السبت'];
+        $html .= '<table><thead><tr><th>اليوم</th><th>التاريخ</th><th>الورديات التي حضر وانصرف فيها</th></tr></thead><tbody>';
+
+        for ($day = Carbon::parse($fromDate); $day->toDateString() <= $toDate; $day->addDay()) {
+            $date = $day->toDateString();
+            $html .= '<tr><td>' . $dayNames[$day->dayOfWeek] . '</td><td>' . $day->format('d/m/Y') . '</td><td>';
+            $dayShifts = $shiftsByDate[$date] ?? [];
+            if (empty($dayShifts)) {
+                $html .= '<span class="empty">—</span>';
+            } else {
+                foreach ($dayShifts as $shift) {
+                    $html .= '<div class="shift"><span class="shift-name">' . e($shift['name']) . '</span>';
+                    if ($shift['in']) {
+                        $html .= '<span class="time">دخول ' . e($shift['in']) . ' (' . e($shift['in_type']) . ')</span>';
+                    }
+                    if ($shift['out']) {
+                        $html .= '<span class="time">خروج ' . e($shift['out']) . ' (' . e($shift['out_type']) . ')</span>';
+                    }
+                    $html .= '</div>';
+                }
+            }
+            $html .= '</td></tr>';
+        }
+
+        $html .= '</tbody></table>';
+        $html .= '<p class="note">تاريخ الطباعة: ' . now()->format('Y-m-d H:i:s') . '</p>';
+        $html .= '</body></html>';
+
+        return response($html, 200)->header('Content-Type', 'text/html; charset=UTF-8');
+    }
+
+    /** اسم الوردية: إسناد الموظف أولاً، ثم أقرب وردية لوقت البصمة. */
+    private function resolveShiftName(Employee $employee, Carbon $anchor, string $boundary, string $tz): string
+    {
+        $date = $anchor->copy()->setTimezone($tz)->toDateString();
+        $shiftId = $employee->getEffectiveShiftForDate($date) ?: $employee->work_shift_id;
+        $assigned = $shiftId ? WorkShift::find($shiftId) : null;
+        $nearest = $this->nearestShiftForBoundary($anchor, $boundary, $tz);
+
+        if ($assigned) {
+            $assignedDistance = $this->boundaryDistanceMinutes($anchor, $assigned, $boundary, $tz);
+            $nearestDistance = $nearest ? $this->boundaryDistanceMinutes($anchor, $nearest, $boundary, $tz) : PHP_INT_MAX;
+            if (!$nearest || $assignedDistance <= $nearestDistance) {
+                return $assigned->name ?: 'بدون اسم';
+            }
+        }
+
+        return $nearest?->name ?: ($assigned?->name ?: 'بدون وردية');
+    }
+
+    private function nearestShiftForBoundary(Carbon $punch, string $field, string $tz): ?WorkShift
+    {
+        $shifts = WorkShift::where('active', true)->get();
+        if ($shifts->isEmpty()) {
+            $shifts = WorkShift::all();
+        }
+
+        $best = null;
+        $bestDistance = PHP_INT_MAX;
+        foreach ($shifts as $shift) {
+            $distance = $this->boundaryDistanceMinutes($punch, $shift, $field, $tz);
+            if ($distance < $bestDistance) {
+                $best = $shift;
+                $bestDistance = $distance;
+            }
+        }
+
+        return $best;
+    }
+
+    /** الفرق بالدقائق بين البصمة وأقرب حدّ للوردية (أمس/اليوم/غداً). */
+    private function boundaryDistanceMinutes(Carbon $punch, WorkShift $shift, string $field, string $tz): int
+    {
+        if (!$shift->{$field}) {
+            return PHP_INT_MAX;
+        }
+        $local = $punch->copy()->setTimezone($tz);
+        $punchMinutes = ((int) $local->format('H')) * 60 + (int) $local->format('i');
+        [$hours, $minutes] = explode(':', substr($shift->{$field}, 0, 5));
+        $shiftMinutes = ((int) $hours) * 60 + (int) $minutes;
+
+        $best = PHP_INT_MAX;
+        foreach ([-1, 0, 1] as $offset) {
+            $best = min($best, abs($offset * 1440 + $shiftMinutes - $punchMinutes));
+        }
+
+        return $best;
     }
 
     /**

@@ -273,6 +273,7 @@ Route::middleware('auth:sanctum')->group(function () {
     Route::post('/attendance-records/{id}/apply-deduction', [AttendanceRecordController::class, 'applyDeduction']);
     Route::get('/pdf/export/attendance', [AttendanceRecordController::class, 'exportPdf']);
     Route::get('/pdf/export/attendance/present-now', [AttendanceRecordController::class, 'exportPresentNowPdf']);
+    Route::get('/pdf/export/shifts', [AttendanceRecordController::class, 'exportShifts']);
 
     /*
     |-----------------------------------------------------------------------
