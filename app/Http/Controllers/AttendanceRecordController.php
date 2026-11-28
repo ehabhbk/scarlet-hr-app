@@ -155,6 +155,11 @@ class AttendanceRecordController extends Controller
 
     public function store(Request $request)
     {
+        // التسجيل اليدوي صلاحية مستقلة (نفس فكرة زر «قبول عذر»)
+        if (!$this->userHasAnyPermission($request, ['attendance.manual_entry', 'attendance.manage'])) {
+            return response()->json(['error' => 'ليس لديك صلاحية التسجيل اليدوي للحضور'], 403);
+        }
+
         $data = $request->validate([
             'employee_id' => 'required|exists:employees,id',
             'date' => 'required|date',
@@ -238,9 +243,11 @@ class AttendanceRecordController extends Controller
             'notes' => 'nullable|string',
         ]);
 
-        // تعديل بصمة مفردة من نافذة «تعديل البصمة»: لا نحذف البصمة الأصلية أبداً،
-        // بل نضيف البصمة المعدّلة كحركة جديدة (أو نملأ الطرف الفارغ في نفس الجلسة).
+        // تعديل بصمة مفردة من نافذة «تعديل البصمة»: صلاحية مستقلة مثل زر قبول العذر.
         if (!empty($data['punch_kind'])) {
+            if (!$this->userHasAnyPermission($request, ['attendance.edit_punch', 'attendance.manage'])) {
+                return response()->json(['error' => 'ليس لديك صلاحية تعديل البصمة'], 403);
+            }
             return $this->updateSinglePunch($record, $data);
         }
 
@@ -315,10 +322,40 @@ class AttendanceRecordController extends Controller
     }
 
     /**
-     * تعديل البصمة نفسها في مكانها: يتغيّر وقتها ونوعها داخل نفس السجل
-     * (نفس المعرّف) فلا تختفي من السجل. إن تغيّر النوع من حضور إلى انصراف
-     * —أو العكس— نحتفظ بالبصمة المقابلة في سجل مستقل حتى لا تضيع هي الأخرى.
-     * ويُسجَّل اتجاه البصمة المعدّلة ليُعتمد عند معالجة البصمة التالية.
+     * فحص صلاحية الحضور بنفس طريقة «قبول عذر»: الأدمن (*) أو إحدى الصلاحيات المذكورة.
+     */
+    private function userHasAnyPermission(Request $request, array $permissions): bool
+    {
+        $user = $request->user();
+        if (!$user) {
+            return false;
+        }
+
+        $perms = $user->role?->permissions ?? [];
+        if (is_string($perms)) {
+            $perms = [$perms];
+        }
+        if (!is_array($perms)) {
+            return false;
+        }
+        if (in_array('*', $perms, true)) {
+            return true;
+        }
+
+        foreach ($permissions as $permission) {
+            if (in_array($permission, $perms, true)) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * تعديل البصمة في مكانها داخل نفس السجل (نفس المعرّف) فلا تختفي من السجل.
+     * تحويل حضور ↔ انصراف ينقل البصمة إلى الحقل الآخر في نفس الصف، وأي بصمة
+     * كانت تشغل الحقل الآخر تُحفظ في صف مستقل حتى لا تضيع.
+     * يُسجَّل اتجاه البصمة المعدّلة ليكون اتجاه البصمة التالية معاكساً له.
      */
     private function updateSinglePunch(AttendanceRecord $record, array $data)
     {
@@ -327,24 +364,29 @@ class AttendanceRecordController extends Controller
         }
 
         $tz = 'Africa/Khartoum';
-        // النوع المختار في نافذة التعديل هو الذي يحدد الحقل الهدف،
-        // فتحويل حضور إلى انصراف ينقل البصمة نفسها إلى حقل الانصراف.
-        $editType = strtolower((string) ($data['edit_type'] ?? ''));
+
+        // النوع المختار في نافذة التعديل يحدد الحقل الهدف (نتعامل مع checkout و check_out).
+        $editType = strtolower(str_replace('_', '', (string) ($data['edit_type'] ?? '')));
         $isIn = !str_contains($editType, 'checkout');
         $targetField = $isIn ? 'check_in_time' : 'check_out_time';
         $targetTypeField = $isIn ? 'check_in_type' : 'check_out_type';
+        $targetExtraFields = $isIn
+            ? ['check_in_delay_minutes' => 0, 'has_delay' => false, 'delay_deduction' => 0, 'delay_excused' => false, 'check_in_excused' => false]
+            : ['check_out_early_minutes' => 0, 'early_leave_deduction' => 0, 'check_out_excused' => false];
 
-        // هل غيّر المستخدم نوع البصمة أم عدّل وقتها فقط؟
+        // اتجاه البصمة الأصلية كما أرسلته الواجهة، مع تحقق من الحقل الممتلئ فعلاً.
         $originalKind = strtolower((string) ($data['punch_kind'] ?? ''));
         if (!in_array($originalKind, ['in', 'out'], true)) {
-            $originalKind = $isIn ? 'in' : 'out';
+            $originalKind = !empty($record->check_out_time) && empty($record->check_in_time) ? 'out' : 'in';
         }
-        $typeChanged = $originalKind !== ($isIn ? 'in' : 'out');
-
-        // الحقل الذي تسكنه البصمة الأصلية (قبل التعديل) — وهو نفسه الحقل الهدف
-        // إن لم يتغيّر النوع.
         $sourceField = $originalKind === 'out' ? 'check_out_time' : 'check_in_time';
         $sourceTypeField = $originalKind === 'out' ? 'check_out_type' : 'check_in_type';
+        // إن كانت الواجهة ترسل اتجاهاً قديماً/خاطئاً نعتمد الحقل الممتلئ حتى لا نحذف بصمة أخرى.
+        if (empty($record->{$sourceField})) {
+            $sourceField = $targetField === 'check_in_time' ? 'check_out_time' : 'check_in_time';
+            $sourceTypeField = $sourceField === 'check_in_time' ? 'check_in_type' : 'check_out_type';
+        }
+        $typeChanged = $sourceField !== $targetField;
 
         $rawTime = $data['fingerprint_time'];
         $recordDate = $record->date instanceof Carbon ? $record->date->toDateString() : substr((string) $record->date, 0, 10);
@@ -362,8 +404,8 @@ class AttendanceRecordController extends Controller
             $type = 'on_time';
         }
 
-        // عند تغيير النوع: البصمة المعدّلة تنتقل إلى الحقل الجديد في نفس السجل،
-        // وأي بصمة كانت تشغل الحقل الجديد تُحفظ في سجل منفصل حتى لا تضيع.
+        // عند تغيير النوع: نحتفظ بالبصمة الأخرى في صف مستقل، ثم نفرغ حقلها
+        // في نفس السجل قبل كتابة البصمة المعدّلة مكانها.
         if ($typeChanged) {
             if (!empty($record->{$targetField})) {
                 $otherPunch = $record->{$targetField} instanceof Carbon
@@ -379,21 +421,43 @@ class AttendanceRecordController extends Controller
                 ]);
             }
 
-            // إزالة البصمة من حقلها القديم داخل نفس السجل (لا سجل جديد لها).
             $record->{$sourceField} = null;
             $record->{$sourceTypeField} = null;
+            // تنظيف قيم الخصم/Tأخير الخاصة بالبصمة القديمة حتى لا تظهر على البصمة الجديدة.
+            if ($sourceField === 'check_in_time') {
+                $record->check_in_delay_minutes = 0;
+                $record->has_delay = false;
+                $record->delay_deduction = 0;
+                $record->delay_excused = false;
+                $record->check_in_excused = false;
+            } else {
+                $record->check_out_early_minutes = 0;
+                $record->early_leave_deduction = 0;
+                $record->check_out_excused = false;
+            }
         }
 
-        // البصمة المعدّلة تُكتب في نفس السجل (نفس المعرّف) — لا سجل جديد لها.
+        // البصمة المعدّلة تُكتب في نفس السجل (نفس المعرّف).
         $record->{$targetField} = $punchTime;
         $record->{$targetTypeField} = $type;
+        foreach ($targetExtraFields as $field => $value) {
+            $record->{$field} = $value;
+        }
         if (array_key_exists('notes', $data)) {
             $record->notes = $data['notes'];
         }
 
+        // إن صار السجل بصمة واحدة نضع تاريخها الصحيح ليظهر في النطاق المطلوب.
+        $otherField = $isIn ? 'check_out_time' : 'check_in_time';
+        if (empty($record->{$otherField})) {
+            $record->date = $punchTime->toDateString();
+        }
+        $record->is_absent = false;
+
         $this->calculateDeductions($record, $isIn ? $type : null, $isIn ? null : $type);
         $record->refresh();
 
+        // البصمة التالية للجهاز تعاكس هذه البصمة المعدّلة.
         $this->setManualPunchState($record->employee_id, $isIn ? 'in' : 'out', $punchTime, $record->id);
 
         return response()->json([
@@ -461,11 +525,7 @@ class AttendanceRecordController extends Controller
 
     public function excuseDelay(Request $request, $id)
     {
-        $user = $request->user();
-        $permissions = $user->role?->permissions ?? [];
-        $isAdmin = in_array('*', $permissions);
-        
-        if (!$isAdmin && !in_array('attendance.excuse', $permissions) && !in_array('attendance.manage', $permissions)) {
+        if (!$this->userHasAnyPermission($request, ['attendance.excuse', 'attendance.manage'])) {
             return response()->json(['error' => 'ليس لديك صلاحية قبول العذر'], 403);
         }
         
@@ -485,11 +545,7 @@ class AttendanceRecordController extends Controller
 
     public function excuseEarlyLeave(Request $request, $id)
     {
-        $user = $request->user();
-        $permissions = $user->role?->permissions ?? [];
-        $isAdmin = in_array('*', $permissions);
-        
-        if (!$isAdmin && !in_array('attendance.excuse', $permissions) && !in_array('attendance.manage', $permissions)) {
+        if (!$this->userHasAnyPermission($request, ['attendance.excuse', 'attendance.manage'])) {
             return response()->json(['error' => 'ليس لديك صلاحية قبول العذر'], 403);
         }
         
@@ -507,11 +563,7 @@ class AttendanceRecordController extends Controller
 
     public function excuseAbsence(Request $request, $id)
     {
-        $user = $request->user();
-        $permissions = $user->role?->permissions ?? [];
-        $isAdmin = in_array('*', $permissions);
-        
-        if (!$isAdmin && !in_array('attendance.excuse', $permissions) && !in_array('attendance.manage', $permissions)) {
+        if (!$this->userHasAnyPermission($request, ['attendance.excuse', 'attendance.manage'])) {
             return response()->json(['error' => 'ليس لديك صلاحية قبول العذر'], 403);
         }
         
@@ -1255,13 +1307,16 @@ class AttendanceRecordController extends Controller
             if ($manualState) {
                 $lastWasOut = $manualState['type'] === 'out';
             } else {
-                $maxIn = AttendanceRecord::where('employee_id', $employee->id)->max('check_in_time');
-                $maxOut = AttendanceRecord::where('employee_id', $employee->id)->max('check_out_time');
+                // آخر بصمة فعلية تُقرأ من أحدث وقت لا من max() النصي.
+                $lastIn = AttendanceRecord::where('employee_id', $employee->id)
+                    ->whereNotNull('check_in_time')->orderBy('check_in_time', 'desc')->value('check_in_time');
+                $lastOut = AttendanceRecord::where('employee_id', $employee->id)
+                    ->whereNotNull('check_out_time')->orderBy('check_out_time', 'desc')->value('check_out_time');
 
                 // لا توجد بصمات سابقة → أول بصمة تكون حضوراً.
                 $lastWasOut = true;
-                if ($maxIn || $maxOut) {
-                    $lastWasOut = (bool) $maxOut && (!$maxIn || strtotime($maxOut) >= strtotime($maxIn));
+                if ($lastIn || $lastOut) {
+                    $lastWasOut = (bool) $lastOut && (!$lastIn || strtotime($lastOut) >= strtotime($lastIn));
                 }
             }
 

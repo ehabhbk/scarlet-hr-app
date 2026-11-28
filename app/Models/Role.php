@@ -74,6 +74,7 @@ class Role extends Model
                     'employees.view', 'employees.create', 'employees.edit', 'employees.delete',
                     'departments.view', 'departments.create', 'departments.edit', 'departments.delete',
                     'attendance.view', 'attendance.manage', 'attendance.sync',
+                    'attendance.edit_punch', 'attendance.manual_entry', 'attendance.excuse',
                     'devices.view', 'devices.manage',
                     'leaves.view', 'leaves.approve', 'leaves.reject', 'leaves.manage',
                     'advances.view', 'advances.approve', 'advances.reject', 'advances.manage',

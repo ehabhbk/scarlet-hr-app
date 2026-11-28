@@ -29,6 +29,7 @@ class RoleSeeder extends Seeder
                     'employees.view', 'employees.create', 'employees.edit', 'employees.delete', 'employees.terminate', 'employees.restore', 'employees.evaluate',
                     'departments.view', 'departments.create', 'departments.edit', 'departments.delete',
                     'attendance.view', 'attendance.manage', 'attendance.sync', 'attendance.excuse',
+                    'attendance.edit_punch', 'attendance.manual_entry',
                     'devices.view', 'devices.manage',
                     'leaves.view', 'leaves.approve', 'leaves.reject', 'leaves.manage', 'leaves.request',
                     'advances.view', 'advances.approve', 'advances.reject', 'advances.manage', 'advances.request',
