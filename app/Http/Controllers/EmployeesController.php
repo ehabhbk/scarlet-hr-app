@@ -569,7 +569,24 @@ class EmployeesController extends Controller
     {
         $employee = Employee::findOrFail($id);
 
-        $data = $r->validate([
+        // Normalize FormData values: "" / "null" / "undefined" => null for optional fields
+        $merged = $r->all();
+        $fkFields = ['department_id','attendance_device_id','work_shift_id'];
+        foreach ($merged as $k => $v) {
+            if (is_string($v)) {
+                $trimmed = trim($v);
+                if ($trimmed === '' || $trimmed === 'null' || $trimmed === 'undefined') {
+                    $merged[$k] = null;
+                    continue;
+                }
+            }
+            if (in_array($k, $fkFields, true) && ($v === 0 || $v === '0')) {
+                $merged[$k] = null;
+            }
+        }
+        $r->merge($merged);
+
+        $validator = \Illuminate\Support\Facades\Validator::make($r->all(), [
             'file_number' => 'nullable|string',
             'name' => 'sometimes|required|string',
             'email' => 'nullable|email',
@@ -593,6 +610,9 @@ class EmployeesController extends Controller
             'insurance_amount' => 'nullable|numeric|min:0',
             'bank_name' => 'nullable|string',
             'bank_account' => 'nullable|string',
+            'contract_file' => 'nullable|file|mimes:pdf,doc,docx,jpg,jpeg,png|max:10240',
+            'profile_photo' => 'nullable|image|max:5120',
+            'cv' => 'nullable|file|mimes:pdf,doc,docx|max:10240',
             
             // البيانات الشخصية
             'gender' => 'nullable|in:male,female',
@@ -600,6 +620,20 @@ class EmployeesController extends Controller
             'id_number' => 'nullable|string|max:50',
             'marital_status' => 'nullable|in:single,married,divorced,widowed',
         ]);
+
+        if ($validator->fails()) {
+            \Illuminate\Support\Facades\Log::warning('Employee update validation failed', [
+                'employee_id' => $id,
+                'errors' => $validator->errors()->toArray(),
+                'input_keys' => array_keys($r->except(['profile_photo','cv','contract_file'])),
+            ]);
+            return response()->json([
+                'message' => 'فشل التحقق من البيانات',
+                'errors' => $validator->errors(),
+            ], 422);
+        }
+
+        $data = $validator->validated();
 
         // التحقق من عدم تكرار رقم البصمة عند التعديل
         if (!empty($data['device_user_id'])) {
