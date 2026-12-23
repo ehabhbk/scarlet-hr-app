@@ -54,6 +54,10 @@ class Employee extends Model
 
         // dates / contract
         'hire_date',
+        'contract_start_date',
+        'contract_end_date',
+        'contract_duration_months',
+        'contract_attachment',
 
         // attendance / stats
         'attendance_days',
@@ -106,6 +110,8 @@ class Employee extends Model
      */
     protected $casts = [
         'hire_date' => 'date',
+        'contract_start_date' => 'date',
+        'contract_end_date' => 'date',
         'base_salary' => 'decimal:2',
         'advance' => 'decimal:2',
         'position_allowance' => 'decimal:2',
@@ -130,6 +136,7 @@ class Employee extends Model
     protected $appends = [
         'profile_photo_url',
         'cv_url',
+        'contract_attachment_url',
     ];
 
     /* -----------------------------------------------------------------
@@ -361,6 +368,13 @@ class Employee extends Model
     public function getProfilePhotoUrlAttribute()
     {
         return $this->profile_photo ? Storage::url($this->profile_photo) : null;
+    }
+
+    public function getContractAttachmentUrlAttribute()
+    {
+        if (!$this->contract_attachment) return null;
+        if (str_starts_with($this->contract_attachment, 'http')) return $this->contract_attachment;
+        return url('storage/' . $this->contract_attachment);
     }
 
     public function getCvUrlAttribute()

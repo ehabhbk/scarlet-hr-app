@@ -110,18 +110,24 @@ class AdvancesController extends Controller
             $maxAmount = $longSettings['max_amount'] ?? 500000;
         }
 
-        // Check minimum service months (not required for short advances)
-        if ($type === 'long' && $employee && $employee->hire_date) {
-            $hireDate = new \DateTime($employee->hire_date);
-            $now = new \DateTime();
-            $serviceYears = $hireDate->diff($now)->y;
-            $serviceMonths = $hireDate->diff($now)->m;
-            $totalMonths = ($serviceYears * 12) + $serviceMonths;
-            $minMonths = $longSettings['min_service_months'] ?? 6;
-
-            if ($totalMonths < $minMonths) {
+        // Check minimum service months
+        $minMonths = (int) (($type === 'short' ? ($shortSettings['min_service_months'] ?? 0) : ($longSettings['min_service_months'] ?? 6)));
+        if ($minMonths > 0) {
+            if (!$employee->hire_date) {
                 return response()->json([
-                    'message' => "يجب أن تكون مدة خدمتك {$minMonths} أشهر على الأقل. مدة خدمتك الحالية: {$totalMonths} شهر",
+                    'message' => 'عفواً لم تتجاوز فترة الخدمة المطلوبة المسموحة للسلفيات',
+                    'error' => 'insufficient_service'
+                ], 422);
+            }
+            $hireDate = \Carbon\Carbon::parse($employee->hire_date)->startOfDay();
+            $now = \Carbon\Carbon::now()->startOfDay();
+            $totalMonths = (int) $hireDate->diffInMonths($now);
+            if ($totalMonths < $minMonths) {
+                $msg = $type === 'short'
+                    ? 'عفواً لم تتجاوز فترة الخدمة المطلوبة المسموحة للسلفيات'
+                    : "يجب أن تكون قد أكملت {$minMonths} شهر من الخدمة. مدة خدمتك الحالية: {$totalMonths} شهر";
+                return response()->json([
+                    'message' => $msg,
                     'error' => 'insufficient_service'
                 ], 422);
             }

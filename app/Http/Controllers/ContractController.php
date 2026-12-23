@@ -34,7 +34,9 @@ class ContractController extends Controller
             $stampBase64 = 'data:image/' . pathinfo($orgStamp, PATHINFO_EXTENSION) . ';base64,' . base64_encode(file_get_contents($orgStamp));
         }
 
-        $durationMonths = $request->input('duration_months', 12);
+        $durationMonths = (int) $request->input('duration_months', 12);
+        $startDate = $request->input('start_date') ?: ($employee->contract_end_date?->copy()->addDay()->format('Y-m-d') ?? now()->format('Y-m-d'));
+        $endDate = \Carbon\Carbon::parse($startDate)->addMonthsNoOverflow($durationMonths)->subDay()->format('Y-m-d');
         $baseSalary = floatval($employee->base_salary) ?: 0;
         $positionAllowance = floatval($employee->position_allowance) ?: 0;
         $totalSalary = $baseSalary + $positionAllowance;
@@ -49,6 +51,8 @@ class ContractController extends Controller
             'positionAllowance' => $positionAllowance,
             'totalSalary' => $totalSalary,
             'durationMonths' => $durationMonths,
+            'startDate' => $startDate,
+            'endDate' => $endDate,
             'date' => now()->format('Y-m-d'),
             'logoBase64' => $logoBase64,
             'stampBase64' => $stampBase64,
@@ -78,6 +82,15 @@ class ContractController extends Controller
         $pdfContent = $pdf->Output('contract.pdf', 'S');
 
         $filename = "contract_{$employee->name}_{$data['date']}.pdf";
+        $dir = storage_path('app/public/contracts');
+        if (!is_dir($dir)) { @mkdir($dir, 0755, true); }
+        $stored = 'contracts/' . time() . '_' . preg_replace('/[^A-Za-z0-9_-.]/', '_', $filename);
+        file_put_contents(storage_path('app/public/' . $stored), $pdfContent);
+        $employee->contract_start_date = $startDate;
+        $employee->contract_end_date = $endDate;
+        $employee->contract_duration_months = $durationMonths;
+        $employee->contract_attachment = $stored;
+        $employee->save();
 
         return response($pdfContent, 200)
             ->header('Content-Type', 'application/pdf')

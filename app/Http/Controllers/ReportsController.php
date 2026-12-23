@@ -64,6 +64,10 @@ class ReportsController extends Controller
         $data = $employees->map(function($emp) use ($month, $year, $salaryData) {
             $baseSalary = (float) ($emp->base_salary ?? 0);
             $positionAllowance = (float) ($emp->position_allowance ?? 0);
+            $hireProrate = self::hireMonthFactor($emp->hire_date ?? null, (int) $month, (int) $year);
+            $prorationFactor = $hireProrate['factor'];
+            $baseSalary = round($baseSalary * $prorationFactor, 2);
+            $positionAllowance = round($positionAllowance * $prorationFactor, 2);
             
             // Split compensations into fixed (allowances) and one-time (button incentives)
             $allowanceTypes = ['transport', 'housing', 'food', 'phone', 'education', 'medical', 'other', 'custom'];
@@ -90,9 +94,9 @@ class ReportsController extends Controller
             $allowancesList = $fixedAllowances->map(fn($a) => [
                 'type' => $a->type ?? 'other',
                 'name' => $this->getAllowanceName($a->type),
-                'amount' => (float) $a->value,
+                'amount' => round((float) $a->value * $prorationFactor, 2),
             ])->values()->toArray();
-            $totalAllowances = (float) $fixedAllowances->sum('value');
+            $totalAllowances = round((float) $fixedAllowances->sum('value') * $prorationFactor, 2);
 
             $incentivesList = $fixedIncentives->merge($oneTimeIncentives)->map(fn($i) => [
                 'type' => $i->type,
@@ -106,7 +110,7 @@ class ReportsController extends Controller
             
             // Insurance
             $insuranceType = $emp->insurance_type ?? 'none';
-            $insuranceAmount = (float) ($emp->insurance_amount ?? 0);
+            $insuranceAmount = round((float) ($emp->insurance_amount ?? 0) * $prorationFactor, 2);
             
             // Get deductions (for current month only — filtered by eager loading)
             $otherDeductions = (float) $emp->deductions->sum('amount');
@@ -150,6 +154,7 @@ class ReportsController extends Controller
                 'department' => $emp->department?->name ?? '-',
                 'department_id' => $emp->department_id,
                 'job_title' => $emp->position ?? '-',
+                'hire_date' => $emp->hire_date?->format('Y-m-d'),
                 'base_salary' => $baseSalary,
                 'position_allowance' => $positionAllowance,
                 'allowances' => $allowancesList,
@@ -176,6 +181,10 @@ class ReportsController extends Controller
                 'net_salary' => $netSalary,
                 'month' => $month,
                 'year' => $year,
+                'prorated' => $hireProrate['prorated'],
+                'hire_prorate_days' => $hireProrate['worked_days'],
+                'hire_prorate_total_days' => $hireProrate['days_in_month'],
+                'hire_prorate_factor' => $hireProrate['factor'],
             ];
         });
 
@@ -1173,6 +1182,10 @@ class ReportsController extends Controller
     {
         $baseSalary = (float) ($emp->base_salary ?? 0);
         $positionAllowance = (float) ($emp->position_allowance ?? 0);
+        $hireProrate = self::hireMonthFactor($emp->hire_date ?? null, (int) $month, (int) $year);
+        $prorationFactor = $hireProrate['factor'];
+        $baseSalary = round($baseSalary * $prorationFactor, 2);
+        $positionAllowance = round($positionAllowance * $prorationFactor, 2);
 
         $allowanceTypes = ['transport', 'housing', 'food', 'phone', 'education', 'medical', 'other', 'custom'];
         $fixedAllowances = $emp->compensations->filter(function($item) use ($allowanceTypes) {
@@ -1195,11 +1208,11 @@ class ReportsController extends Controller
                 && date('Y', strtotime($item->date)) == $year;
         });
 
-        $totalAllowances = (float) $fixedAllowances->sum('value');
+        $totalAllowances = round((float) $fixedAllowances->sum('value') * $prorationFactor, 2);
         $totalIncentives = (float) $fixedIncentives->sum('value') + (float) $oneTimeIncentives->sum('value');
         $grossSalary = $baseSalary + $positionAllowance + $totalAllowances + $totalIncentives;
 
-        $insuranceAmount = (float) ($emp->insurance_amount ?? 0);
+        $insuranceAmount = round((float) ($emp->insurance_amount ?? 0) * $prorationFactor, 2);
         $otherDeductions = (float) $emp->deductions->sum('amount');
 
         $attendanceDeductions = $emp->attendanceRecords
@@ -1265,6 +1278,33 @@ class ReportsController extends Controller
         if ($raw === null) return [];
         $data = is_array($raw) ? $raw : (is_array(json_decode($raw, true)) ? json_decode($raw, true) : []);
         return $data['brackets'] ?? $data;
+    }
+
+    /**
+     * احتساب معامل شهر التعيين الأول: يُحتسب للموظف فقط من تاريخ تعيينه حتى نهاية الشهر.
+     * مثال: تعيين يوم 20 في شهر 30 يوماً => 11/30 من الراتب.
+     */
+    public static function hireMonthFactor($hireDate, int $month, int $year): array
+    {
+        $daysInMonth = cal_days_in_month(CAL_GREGORIAN, $month, $year);
+        $monthStart = Carbon::create($year, $month, 1)->startOfDay();
+        $monthEnd = Carbon::create($year, $month, $daysInMonth)->endOfDay();
+
+        if (!$hireDate) {
+            return ['factor' => 1.0, 'prorated' => false, 'worked_days' => $daysInMonth, 'days_in_month' => $daysInMonth];
+        }
+
+        $hire = Carbon::parse($hireDate)->startOfDay();
+        if ($hire->gt($monthEnd)) {
+            return ['factor' => 0.0, 'prorated' => true, 'worked_days' => 0, 'days_in_month' => $daysInMonth];
+        }
+        if ($hire->lte($monthStart)) {
+            return ['factor' => 1.0, 'prorated' => false, 'worked_days' => $daysInMonth, 'days_in_month' => $daysInMonth];
+        }
+
+        $workedDays = (int) $hire->diffInDays($monthEnd) + 1; // شامل يوم التعيين
+        $factor = $daysInMonth > 0 ? ($workedDays / $daysInMonth) : 1.0;
+        return ['factor' => round($factor, 8), 'prorated' => true, 'worked_days' => $workedDays, 'days_in_month' => $daysInMonth];
     }
 
     private function formatAttendanceRecords($records): array
